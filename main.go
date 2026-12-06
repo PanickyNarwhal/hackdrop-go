@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"flag"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
+	"mime/multipart"
 	"net"
 	"net/http"
 	"os"
@@ -15,6 +17,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -48,7 +51,7 @@ func main() {
 	fmt.Printf("  Local IP  : %s:%d (IPv6 %s)\n", state.LocalIPv4, state.HTTPSPort, state.LocalIPv6)
 	fmt.Printf("  Downloads : %s\n", state.DownloadDir)
 	fmt.Printf("  BLE Frame : %s\n", state.BLEFrameHex)
-	fmt.Printf("  Version   : 0.2.1-alpha\n")
+	fmt.Printf("  Version   : 0.3-alpha\n")
 	fmt.Printf("============================================================\n")
 
 	if !*headless {
@@ -96,7 +99,10 @@ func startDesktopUIServer(ctx context.Context, app *App, preferredPort int) (str
 			IPAddr      string `json:"ipAddr"`
 			Port        int    `json:"port"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		peer := app.AddPeer(req.DisplayName, req.ModelName, req.IPAddr, req.Port)
 		writeJSON(w, peer)
 	})
@@ -118,30 +124,34 @@ func startDesktopUIServer(ctx context.Context, app *App, preferredPort int) (str
 	})
 
 	mux.HandleFunc("/api/upload-temp", func(w http.ResponseWriter, r *http.Request) {
-		if err := r.ParseMultipartForm(512 << 20); err != nil {
+		if err := r.ParseMultipartForm(64 << 20); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		defer func() { _ = r.MultipartForm.RemoveAll() }()
+
 		peerID := r.FormValue("peerId")
 		files := r.MultipartForm.File["files"]
-		tmpDir := filepath.Join(os.TempDir(), "hackdrop-staging")
-		_ = os.MkdirAll(tmpDir, 0755)
+		if len(files) == 0 {
+			http.Error(w, "no files uploaded", http.StatusBadRequest)
+			return
+		}
+
+		// each send gets its own temp folder, deleted when the request finishes
+		tmpDir, err := os.MkdirTemp("", "hackdrop-staging-")
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		defer os.RemoveAll(tmpDir)
 
 		var stagedPaths []string
 		for _, fh := range files {
-			src, err := fh.Open()
+			dstPath, err := stageUploadedFile(fh, tmpDir)
 			if err != nil {
-				continue
+				http.Error(w, err.Error(), http.StatusInternalServerError)
+				return
 			}
-			dstPath := filepath.Join(tmpDir, filepath.Base(fh.Filename))
-			dst, err := os.Create(dstPath)
-			if err != nil {
-				_ = src.Close()
-				continue
-			}
-			_, _ = dst.ReadFrom(src)
-			_ = dst.Close()
-			_ = src.Close()
 			stagedPaths = append(stagedPaths, dstPath)
 		}
 
@@ -149,7 +159,7 @@ func startDesktopUIServer(ctx context.Context, app *App, preferredPort int) (str
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
 		}
-		writeJSON(w, map[string]any{"status": "sent", "files": stagedPaths})
+		writeJSON(w, map[string]any{"status": "sent", "files": len(stagedPaths)})
 	})
 
 	mux.HandleFunc("/api/prompt", func(w http.ResponseWriter, r *http.Request) {
@@ -157,7 +167,10 @@ func startDesktopUIServer(ctx context.Context, app *App, preferredPort int) (str
 			TransferID string `json:"transferId"`
 			Accept     bool   `json:"accept"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		ok := app.RespondPrompt(req.TransferID, req.Accept)
 		writeJSON(w, map[string]bool{"resolved": ok})
 	})
@@ -168,7 +181,10 @@ func startDesktopUIServer(ctx context.Context, app *App, preferredPort int) (str
 			VisibilityMode string `json:"visibilityMode"`
 			AutoAccept     bool   `json:"autoAccept"`
 		}
-		_ = json.NewDecoder(r.Body).Decode(&req)
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
 		app.SaveSettings(req.ComputerName, req.VisibilityMode, req.AutoAccept)
 		writeJSON(w, app.GetState())
 	})
@@ -180,9 +196,9 @@ func startDesktopUIServer(ctx context.Context, app *App, preferredPort int) (str
 	}
 
 	srv := &http.Server{
-		Handler:      mux,
-		ReadTimeout:  60 * time.Second,
-		WriteTimeout: 60 * time.Second,
+		Handler:           guardLocalAPI(ln.Addr().String(), mux),
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	go func() {
@@ -227,4 +243,60 @@ func launchNativeAppWindow(url string) {
 func writeJSON(w http.ResponseWriter, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	_ = json.NewEncoder(w).Encode(v)
+}
+
+// blocks other websites from using the local api: host has to match, origin has to match, and api calls need the X-HackDrop header
+func guardLocalAPI(listenAddr string, next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Host != listenAddr {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if origin := r.Header.Get("Origin"); origin != "" && origin != "http://"+listenAddr {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if strings.HasPrefix(r.URL.Path, "/api/") {
+			if r.Header.Get("X-HackDrop") != "1" {
+				http.Error(w, "forbidden", http.StatusForbidden)
+				return
+			}
+			if r.URL.Path != "/api/state" && r.Method != http.MethodPost {
+				http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// copies an uploaded file into its own subfolder so it keeps its real name and can't overwrite another file
+func stageUploadedFile(fh *multipart.FileHeader, dir string) (string, error) {
+	src, err := fh.Open()
+	if err != nil {
+		return "", err
+	}
+	defer src.Close()
+
+	name := filepath.Base(fh.Filename)
+	if name == "." || name == ".." || name == string(filepath.Separator) {
+		name = "upload"
+	}
+	subDir, err := os.MkdirTemp(dir, "f")
+	if err != nil {
+		return "", err
+	}
+	dstPath := filepath.Join(subDir, name)
+	dst, err := os.Create(dstPath)
+	if err != nil {
+		return "", err
+	}
+	if _, err := io.Copy(dst, src); err != nil {
+		_ = dst.Close()
+		return "", err
+	}
+	if err := dst.Close(); err != nil {
+		return "", err
+	}
+	return dstPath, nil
 }

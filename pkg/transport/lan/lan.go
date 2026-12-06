@@ -142,7 +142,7 @@ func detectBestWirelessInterface() (*net.Interface, net.IP, net.IP, error) {
 			ip := ipNet.IP
 			if ip4 := ip.To4(); ip4 != nil {
 				// Skip VirtualBox Host-Only default IP (192.168.56.1) and Tailscale CGNAT (100.64.0.0/10)
-				if ip4.String() == "192.168.56.1" || ip4[0] == 100 {
+				if ip4.String() == "192.168.56.1" || (ip4[0] == 100 && ip4[1]&0xC0 == 64) {
 					continue
 				}
 				v4IP = ip4

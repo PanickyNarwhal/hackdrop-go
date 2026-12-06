@@ -49,8 +49,8 @@ func BuildRadiotapAWDLFrame(srcMAC net.HardwareAddr, actionPayload []byte) []byt
 	dot11[0] = 0xD0 // Frame Control: Type=Management (0), Subtype=Action (13)
 	dot11[1] = 0x00
 	// Duration = 0
-	copy(dot11[4:10], AWDLBroadcastMAC) // Addr1 (DA): 00:25:00:ff:94:73
-	copy(dot11[10:16], srcMAC)          // Addr2 (SA): Our AWDL MAC
+	copy(dot11[4:10], AWDLBroadcastMAC)  // Addr1 (DA): 00:25:00:ff:94:73
+	copy(dot11[10:16], srcMAC)           // Addr2 (SA): Our AWDL MAC
 	copy(dot11[16:22], AWDLBroadcastMAC) // Addr3 (BSSID): AWDL BSSID
 
 	frame := make([]byte, 0, len(radiotap)+len(dot11)+len(actionPayload))

@@ -49,6 +49,7 @@ type SystemState struct {
 	BLEPeers        []ble.DiscoveredBLEPeer     `json:"blePeers"`
 	RecentPackets   []PacketLog                 `json:"recentPackets"`
 	RecentEvents    []airdrop.TransferEvent     `json:"recentEvents"`
+	PendingPrompts  []airdrop.TransferPrompt    `json:"pendingPrompts"`
 }
 
 // Coordinator manages the BLE Continuity Advertiser, AWDL + Wi-Fi Aware + LAN transports,
@@ -395,8 +396,11 @@ func (c *Coordinator) UpdateSettings(computerName, visibilityMode string, autoAc
 		c.visibilityMode = visibilityMode
 	}
 	c.autoAccept = autoAccept
+	// grab these while still locked
+	name := c.computerName
+	visible := c.visibilityMode != "Off"
 	c.mu.Unlock()
-	c.airdropServer.SetConfig(c.computerName, c.visibilityMode != "Off", autoAccept)
+	c.airdropServer.SetConfig(name, visible, autoAccept)
 }
 
 func (c *Coordinator) State() SystemState {
@@ -418,18 +422,18 @@ func (c *Coordinator) State() SystemState {
 	}
 
 	return SystemState{
-		DeviceID:        c.deviceID,
-		ComputerName:    c.computerName,
-		ModelName:       c.modelName,
-		OS:              runtime.GOOS + "/" + runtime.GOARCH,
-		LocalIPv4:       localV4,
-		LocalIPv6:       localV6,
-		VisibilityMode:  c.visibilityMode,
-		AutoAccept:      c.autoAccept,
-		HTTPSPort:       c.airdropServer.Port(),
-		DownloadDir:     c.downloadDir,
-		BLEAdvertising:  c.visibilityMode != "Off",
-		BLEFrameHex:     hex.EncodeToString(c.bleFrame.EncodeManufacturerData(true)),
+		DeviceID:       c.deviceID,
+		ComputerName:   c.computerName,
+		ModelName:      c.modelName,
+		OS:             runtime.GOOS + "/" + runtime.GOARCH,
+		LocalIPv4:      localV4,
+		LocalIPv6:      localV6,
+		VisibilityMode: c.visibilityMode,
+		AutoAccept:     c.autoAccept,
+		HTTPSPort:      c.airdropServer.Port(),
+		DownloadDir:    c.downloadDir,
+		BLEAdvertising: c.visibilityMode != "Off",
+		BLEFrameHex:    hex.EncodeToString(c.bleFrame.EncodeManufacturerData(true)),
 		Transports: []transport.TransportStatus{
 			c.awdlEngine.Status(),
 			c.nanEngine.Status(),
@@ -439,6 +443,7 @@ func (c *Coordinator) State() SystemState {
 		BLEPeers:        bleList,
 		RecentPackets:   append([]PacketLog(nil), c.packetLogs...),
 		RecentEvents:    append([]airdrop.TransferEvent(nil), c.events...),
+		PendingPrompts:  c.airdropServer.PendingPrompts(),
 	}
 }
 
@@ -473,11 +478,4 @@ func (c *Coordinator) recordPacket(layer, dir, summary, hexBytes string) {
 	if len(c.packetLogs) > 50 {
 		c.packetLogs = c.packetLogs[:50]
 	}
-}
-
-func min(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
 }

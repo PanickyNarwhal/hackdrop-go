@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"log"
 
 	"hackdrop-go/pkg/daemon"
 	"hackdrop-go/pkg/mdns"
@@ -22,7 +23,9 @@ func NewApp(coord *daemon.Coordinator) *App {
 
 func (a *App) startup(ctx context.Context) {
 	a.ctx = ctx
-	_ = a.coordinator.Start(ctx)
+	if err := a.coordinator.Start(ctx); err != nil {
+		log.Printf("HackDrop coordinator failed to start: %v", err)
+	}
 }
 
 func (a *App) shutdown(ctx context.Context) {

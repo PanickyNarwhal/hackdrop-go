@@ -117,10 +117,16 @@ document.getElementById('btn-save-settings').addEventListener('click', async () 
   showToast('Saved device name');
 });
 
+// fetch wrapper that adds the X-HackDrop header the server wants
+function api(path, options = {}) {
+  const headers = Object.assign({ 'X-HackDrop': '1' }, options.headers || {});
+  return fetch(path, Object.assign({}, options, { headers }));
+}
+
 async function updateSettings(payload) {
   isSavingSettings = true;
   try {
-    const res = await fetch('/api/settings', {
+    const res = await api('/api/settings', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(payload)
@@ -136,7 +142,7 @@ async function updateSettings(payload) {
 
 // Wake Nearby (BLE) & Scan Network
 document.getElementById('btn-ble-pulse').addEventListener('click', async () => {
-  const res = await fetch('/api/wakeup', { method: 'POST' });
+  const res = await api('/api/wakeup', { method: 'POST' });
   await res.json();
   showToast('Sent BLE wakeup broadcast');
   await fetchState();
@@ -144,7 +150,7 @@ document.getElementById('btn-ble-pulse').addEventListener('click', async () => {
 
 document.getElementById('btn-subnet-scan').addEventListener('click', async () => {
   showToast('Scanning local network for AirDrop devices...');
-  const res = await fetch('/api/scan-subnet', { method: 'POST' });
+  const res = await api('/api/scan-subnet', { method: 'POST' });
   const data = await res.json();
   showToast(`Network scan complete (${data.found || 0} found)`);
   await fetchState();
@@ -192,7 +198,7 @@ document.getElementById('btn-confirm-add-peer').addEventListener('click', async 
     return;
   }
   showToast(`Connecting to ${ipAddr}...`);
-  const res = await fetch('/api/peer/add', {
+  const res = await api('/api/peer/add', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ displayName, modelName: '', ipAddr, port: 8770 })
@@ -214,7 +220,7 @@ async function sendToPeer(peerId, peerName) {
   formData.append('peerId', peerId);
   selectedFiles.forEach(f => formData.append('files', f));
 
-  const res = await fetch('/api/upload-temp', {
+  const res = await api('/api/upload-temp', {
     method: 'POST',
     body: formData
   });
@@ -236,7 +242,7 @@ async function respondAsk(accept) {
   const id = activePromptId;
   activePromptId = null;
   document.getElementById('ask-modal').classList.add('hidden');
-  await fetch('/api/prompt', {
+  await api('/api/prompt', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ transferId: id, accept })
@@ -248,7 +254,7 @@ async function respondAsk(accept) {
 async function fetchState() {
   if (isSavingSettings) return;
   try {
-    const res = await fetch('/api/state');
+    const res = await api('/api/state');
     currentState = await res.json();
     renderState(currentState);
   } catch (e) {
@@ -281,16 +287,23 @@ function renderState(st) {
   autoBtn.setAttribute('aria-checked', String(!!st.autoAccept));
 
   // Pending /Ask prompt
-  const pendingEvent = (st.recentEvents || []).find(ev => ev.type === 'ask' && ev.prompt && ev.prompt.status === 'pending');
-  if (pendingEvent && activePromptId !== pendingEvent.transferId) {
-    activePromptId = pendingEvent.transferId;
-    const p = pendingEvent.prompt;
+  // the server's pending list is what decides if the prompt shows
+  const pendingPrompt = (st.pendingPrompts || [])[0];
+  const askModal = document.getElementById('ask-modal');
+  if (pendingPrompt && activePromptId !== pendingPrompt.transferId) {
+    activePromptId = pendingPrompt.transferId;
+    const p = pendingPrompt;
+    const files = p.files || [];
     document.getElementById('ask-modal-desc').innerHTML =
-      `<strong>${escapeHTML(p.senderComputerName)}</strong> would like to share ${p.files.length} file(s).`;
-    document.getElementById('ask-modal-files').innerHTML = p.files.map(f =>
+      `<strong>${escapeHTML(p.senderComputerName)}</strong> would like to share ${files.length} file(s).`;
+    document.getElementById('ask-modal-files').innerHTML = files.map(f =>
       `<div>${escapeHTML(f.fileName)}</div>`
     ).join('');
-    document.getElementById('ask-modal').classList.remove('hidden');
+    askModal.classList.remove('hidden');
+  } else if (!pendingPrompt && activePromptId) {
+    // prompt expired or got answered, close the modal
+    activePromptId = null;
+    askModal.classList.add('hidden');
   }
 
   // Render Nearby Devices
@@ -301,6 +314,7 @@ function renderState(st) {
   if (peers.length === 0) {
     peersGrid.innerHTML = `<div class="card empty-state" style="grid-column: 1 / -1;">No nearby devices found yet. Click Scan Network or Add IP above.</div>`;
   } else {
+    // peer names come from the network so they go in data attributes, never inline onclick
     peersGrid.innerHTML = peers.map(p => {
       const initial = (p.displayName || 'D').trim().charAt(0).toUpperCase();
       return `
@@ -312,7 +326,7 @@ function renderState(st) {
               <div class="peer-meta">${escapeHTML(p.ipv4Addr || p.ipv6Addr)}:${p.port}</div>
             </div>
           </div>
-          <button type="button" class="mac-btn mac-btn-primary" onclick="sendToPeer('${escapeHTML(p.instanceId)}', '${escapeHTML(p.displayName)}')">
+          <button type="button" class="mac-btn mac-btn-primary" data-send-peer-id="${escapeHTML(p.instanceId)}" data-send-peer-name="${escapeHTML(p.displayName)}">
             Send
           </button>
         </div>
@@ -386,8 +400,16 @@ function escapeHTML(str) {
     .replace(/&/g, '&amp;')
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;');
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
 }
+
+// one click listener for every send button
+document.getElementById('peers-grid').addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-send-peer-id]');
+  if (!btn) return;
+  sendToPeer(btn.dataset.sendPeerId, btn.dataset.sendPeerName);
+});
 
 fetchState();
 setInterval(fetchState, 2000);
