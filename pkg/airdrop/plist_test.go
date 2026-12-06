@@ -8,7 +8,7 @@ import (
 	"time"
 )
 
-// Tests encode/decode payloads for /discover /ask 
+// Tests encode/decode payloads for /discover /ask
 func TestBinaryPlistRoundTripAndHandshake(t *testing.T) {
 	unicodeName := "Isaac\u2019s MacBook Pro"
 	mediaCaps := []byte(`{"Version":1,"Vendor":{"com.apple":{"LivePhotoFormatVersion":"1"}}}`)

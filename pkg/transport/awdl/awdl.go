@@ -38,14 +38,14 @@ const (
 	SubtypeData uint8 = 0x04 // AWDL Data Frame (L2 LLC/SNAP encapsulated IPv6)
 
 	// AWDL TLV Types
-	TLVTypeSyncTree           uint8 = 0x04
-	TLVTypeElectionParams     uint8 = 0x05
-	TLVTypeChanSeq            uint8 = 0x06
-	TLVTypeEnhancedDataRate   uint8 = 0x07
-	TLVTypeDataPathState      uint8 = 0x0C
-	TLVTypeArpa               uint8 = 0x10
-	TLVTypeVersion            uint8 = 0x15
-	TLVTypeSynchronization    uint8 = 0x07
+	TLVTypeSyncTree         uint8 = 0x04
+	TLVTypeElectionParams   uint8 = 0x05
+	TLVTypeChanSeq          uint8 = 0x06
+	TLVTypeEnhancedDataRate uint8 = 0x07
+	TLVTypeDataPathState    uint8 = 0x0C
+	TLVTypeArpa             uint8 = 0x10
+	TLVTypeVersion          uint8 = 0x15
+	TLVTypeSynchronization  uint8 = 0x07
 )
 
 // SocialChannels are the primary 2.4GHz and 5GHz rendezvous channels used by AWDL (6, 44, 149).
@@ -53,14 +53,14 @@ var SocialChannels = []int{6, 44, 149}
 
 // FrameHeader represents the 12-byte header inside an Apple AWDL 802.11 Action Frame.
 type FrameHeader struct {
-	Category   uint8    // 0x7F (Vendor Specific Action)
-	OUI        [3]byte  // 00:17:F2
-	Type       uint8    // 0x08 (AWDL)
-	Version    uint8    // 0x10 (v1.0)
-	Subtype    uint8    // 0x00 = PSF, 0x03 = MIF
-	Reserved   uint8    // 0x00
-	PhyTxTime  uint32   // PHY transmit timestamp (microseconds)
-	TargetTx   uint32   // Target transmit timestamp (microseconds)
+	Category  uint8   // 0x7F (Vendor Specific Action)
+	OUI       [3]byte // 00:17:F2
+	Type      uint8   // 0x08 (AWDL)
+	Version   uint8   // 0x10 (v1.0)
+	Subtype   uint8   // 0x00 = PSF, 0x03 = MIF
+	Reserved  uint8   // 0x00
+	PhyTxTime uint32  // PHY transmit timestamp (microseconds)
+	TargetTx  uint32  // Target transmit timestamp (microseconds)
 }
 
 // ElectionState holds our local AWDL master election state so iPhones/Macs accept our synchronization clock.
@@ -232,7 +232,7 @@ func (e *Engine) BuildActionFrame(subtype uint8) []byte {
 
 	// 3. Channel Sequence TLV (0x06) - 16 slots across social channels 6, 44, 149
 	chanSeqPayload := make([]byte, 20)
-	chanSeqPayload[0] = 15 // Count - 1 (16 channels)
+	chanSeqPayload[0] = 15   // Count - 1 (16 channels)
 	chanSeqPayload[1] = 0x00 // Encoding (legacy/social)
 	chanSeqPayload[2] = 0x00 // Duplicate count
 	chanSeqPayload[3] = 0x03 // Step count

@@ -29,34 +29,35 @@ const (
 // AirDropFrame represents a decoded or constructible Apple Continuity AirDrop (0x05) BLE advertisement.
 //
 // Wire layout after Company ID (0x4C, 0x00):
-//   Byte 0:      Type (0x05 = AirDrop)
-//   Byte 1:      Length (0x12 = 18 bytes)
-//   Bytes 2..9:  8 bytes of 0x00 padding
-//   Byte 10:     Status / Version flag (typically 0x01)
-//   Bytes 11..12: First 2 bytes of SHA-256(AppleID)
-//   Bytes 13..14: First 2 bytes of SHA-256(Phone)
-//   Bytes 15..16: First 2 bytes of SHA-256(Email)
-//   Bytes 17..18: First 2 bytes of SHA-256(Email2)
-//   Byte 19:     1 byte of 0x00 padding / Wi-Fi Aware capability bit (on iOS 26/27+)
+//
+//	Byte 0:      Type (0x05 = AirDrop)
+//	Byte 1:      Length (0x12 = 18 bytes)
+//	Bytes 2..9:  8 bytes of 0x00 padding
+//	Byte 10:     Status / Version flag (typically 0x01)
+//	Bytes 11..12: First 2 bytes of SHA-256(AppleID)
+//	Bytes 13..14: First 2 bytes of SHA-256(Phone)
+//	Bytes 15..16: First 2 bytes of SHA-256(Email)
+//	Bytes 17..18: First 2 bytes of SHA-256(Email2)
+//	Byte 19:     1 byte of 0x00 padding / Wi-Fi Aware capability bit (on iOS 26/27+)
 type AirDropFrame struct {
-	Status       uint8
-	AppleIDHash  [2]byte
-	PhoneHash    [2]byte
-	EmailHash    [2]byte
-	Email2Hash   [2]byte
-	SupportsNAN  bool // iOS 26/27+ flag indicating Wi-Fi Aware (NAN) datapath capability
+	Status      uint8
+	AppleIDHash [2]byte
+	PhoneHash   [2]byte
+	EmailHash   [2]byte
+	Email2Hash  [2]byte
+	SupportsNAN bool // iOS 26/27+ flag indicating Wi-Fi Aware (NAN) datapath capability
 }
 
 // DiscoveredBLEPeer represents an Apple device detected via BLE Continuity advertisements.
 type DiscoveredBLEPeer struct {
-	Address        string       `json:"address"`
-	RSSI           int16        `json:"rssi"`
-	DeviceCategory string       `json:"deviceCategory"` // e.g. "iPhone", "MacBook", "iPad", "Apple Device"
-	HasAirDrop     bool         `json:"hasAirDrop"`
+	Address        string        `json:"address"`
+	RSSI           int16         `json:"rssi"`
+	DeviceCategory string        `json:"deviceCategory"` // e.g. "iPhone", "MacBook", "iPad", "Apple Device"
+	HasAirDrop     bool          `json:"hasAirDrop"`
 	AirDropFrame   *AirDropFrame `json:"airDropFrame,omitempty"`
-	ActivityStatus string       `json:"activityStatus"`
-	LastSeen       time.Time    `json:"lastSeen"`
-	RawHex         string       `json:"rawHex"`
+	ActivityStatus string        `json:"activityStatus"`
+	LastSeen       time.Time     `json:"lastSeen"`
+	RawHex         string        `json:"rawHex"`
 }
 
 // ShortHash computes the first 2 bytes of SHA-256 for a normalized contact identifier

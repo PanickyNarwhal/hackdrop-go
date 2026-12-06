@@ -30,13 +30,13 @@ const (
 	NANActionSubtype uint8 = 0x13
 
 	// NAN Attribute IDs
-	AttrMasterIndication       uint8 = 0x00
-	AttrCluster                uint8 = 0x01
-	AttrServiceIDList          uint8 = 0x02
-	AttrServiceDescriptor      uint8 = 0x03
-	AttrDeviceCapability       uint8 = 0x0F
-	AttrNDP                    uint8 = 0x10 // Neighbor Datapath (high-speed IPv6 P2P tunnel)
-	AttrAvailability           uint8 = 0x12
+	AttrMasterIndication  uint8 = 0x00
+	AttrCluster           uint8 = 0x01
+	AttrServiceIDList     uint8 = 0x02
+	AttrServiceDescriptor uint8 = 0x03
+	AttrDeviceCapability  uint8 = 0x0F
+	AttrNDP               uint8 = 0x10 // Neighbor Datapath (high-speed IPv6 P2P tunnel)
+	AttrAvailability      uint8 = 0x12
 
 	// AirDropNANServiceName is the standardized service name hashed into the 6-byte NAN Service ID
 	AirDropNANServiceName = "_airdrop._tcp"
@@ -54,14 +54,14 @@ func ComputeNANServiceID(serviceName string) [6]byte {
 // Engine manages Wi-Fi Aware (NAN) discovery and Neighbor Datapath (NDP) setup
 // for communicating with iOS 26/27, macOS 26/27, and Android Quick Share peers.
 type Engine struct {
-	mu            sync.RWMutex
-	running       bool
-	serviceID     [6]byte
-	instanceID    uint8
-	nmiMAC        net.HardwareAddr // NAN Management Interface MAC
-	ndiIPv6       net.IP           // NAN Data Interface IPv6 (fe80::)
-	peers         map[string]transport.PeerLinkInfo
-	cancel        context.CancelFunc
+	mu         sync.RWMutex
+	running    bool
+	serviceID  [6]byte
+	instanceID uint8
+	nmiMAC     net.HardwareAddr // NAN Management Interface MAC
+	ndiIPv6    net.IP           // NAN Data Interface IPv6 (fe80::)
+	peers      map[string]transport.PeerLinkInfo
+	cancel     context.CancelFunc
 }
 
 func NewEngine() *Engine {
@@ -206,4 +206,3 @@ func (e *Engine) ParseServiceDiscoveryFrame(srcMAC net.HardwareAddr, rssi int, f
 	e.mu.Unlock()
 	return &peer, nil
 }
-

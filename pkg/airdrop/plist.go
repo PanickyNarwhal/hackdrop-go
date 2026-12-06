@@ -25,6 +25,9 @@ type bplistNode struct {
 	valRefs  []int
 }
 
+// max objects the decoder will touch, stops payloads that expand forever
+const maxDecodedObjects = 200000
+
 // EncodeBinaryPlist encodes a flat or nested Go map/slice/string/bytes/bool/int structure
 // into an Apple `bplist00` binary property list so iOS and macOS `sharingd` daemons that strictly
 // require `bplist00` over XML plist accept our `/Discover` and `/Ask` responses natively.
@@ -214,6 +217,7 @@ func DecodeBinaryPlist(raw []byte) (any, error) {
 	}
 
 	visited := make(map[int]bool)
+	decodeBudget := maxDecodedObjects
 	var decodeObj func(objIdx int) (any, error)
 	decodeObj = func(objIdx int) (any, error) {
 		if objIdx < 0 || objIdx >= numObjects {
@@ -221,6 +225,11 @@ func DecodeBinaryPlist(raw []byte) (any, error) {
 		}
 		if visited[objIdx] {
 			return nil, nil
+		}
+		// count every object we decode against the budget
+		decodeBudget--
+		if decodeBudget < 0 {
+			return nil, fmt.Errorf("bplist00 payload expands to too many objects")
 		}
 		visited[objIdx] = true
 		defer func() { visited[objIdx] = false }()
@@ -248,9 +257,13 @@ func DecodeBinaryPlist(raw []byte) (any, error) {
 			if pos+byteCount > len(data)-32 {
 				return 0, fmt.Errorf("length integer out of bounds")
 			}
-			val := int(readSizedUint(data[pos : pos+byteCount]))
+			raw := readSizedUint(data[pos : pos+byteCount])
 			pos += byteCount
-			return val, nil
+			// a length bigger than the whole payload is bogus (and could go negative as an int)
+			if raw > uint64(len(data)) {
+				return 0, fmt.Errorf("bplist length %d exceeds payload size", raw)
+			}
+			return int(raw), nil
 		}
 
 		switch hi {

@@ -25,43 +25,61 @@ const (
 // using "./<filename>" relative entry paths as required by iOS and macOS AirDrop receivers.
 func CreateGzipCPIOArchive(filePaths []string) ([]byte, error) {
 	var rawBuf bytes.Buffer
-	gzWriter := gzip.NewWriter(&rawBuf)
+	if err := WriteGzipCPIOArchive(&rawBuf, filePaths); err != nil {
+		return nil, err
+	}
+	return rawBuf.Bytes(), nil
+}
+
+// same as CreateGzipCPIOArchive but writes straight to w instead of returning bytes
+func WriteGzipCPIOArchive(w io.Writer, filePaths []string) error {
+	gzWriter := gzip.NewWriter(w)
 
 	inode := 1
 	for _, fp := range filePaths {
-		info, err := os.Stat(fp)
-		if err != nil {
+		if err := writeODCFile(gzWriter, inode, fp); err != nil {
 			_ = gzWriter.Close()
-			return nil, fmt.Errorf("stat %s: %w", fp, err)
-		}
-		if info.IsDir() {
-			continue
-		}
-
-		data, err := os.ReadFile(fp)
-		if err != nil {
-			_ = gzWriter.Close()
-			return nil, fmt.Errorf("read %s: %w", fp, err)
-		}
-
-		relName := "./" + filepath.Base(fp)
-		if err := writeODCEntry(gzWriter, inode, relName, info.Mode(), info.ModTime(), data); err != nil {
-			_ = gzWriter.Close()
-			return nil, err
+			return err
 		}
 		inode++
 	}
 
 	if err := writeODCTrailer(gzWriter); err != nil {
 		_ = gzWriter.Close()
-		return nil, err
+		return err
 	}
 
-	if err := gzWriter.Close(); err != nil {
-		return nil, err
+	return gzWriter.Close()
+}
+
+// writes one file's header then streams its contents into the archive
+func writeODCFile(w io.Writer, inode int, fp string) error {
+	f, err := os.Open(fp)
+	if err != nil {
+		return fmt.Errorf("open %s: %w", fp, err)
+	}
+	defer f.Close()
+
+	info, err := f.Stat()
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", fp, err)
+	}
+	if info.IsDir() {
+		return nil
+	}
+	// the odc size field is 11 octal digits so 8GB is the max
+	if info.Size() > 077777777777 {
+		return fmt.Errorf("%s is too large for a CPIO odc archive (max 8 GiB)", filepath.Base(fp))
 	}
 
-	return rawBuf.Bytes(), nil
+	relName := "./" + filepath.Base(fp)
+	if err := writeODCHeader(w, inode, relName, info.Mode(), info.ModTime(), info.Size()); err != nil {
+		return err
+	}
+	if _, err := io.CopyN(w, f, info.Size()); err != nil {
+		return fmt.Errorf("read %s: %w", fp, err)
+	}
+	return nil
 }
 
 // ExtractGzipCPIOArchive decompresses and extracts an incoming AirDrop `/Upload` CPIO stream
@@ -116,7 +134,7 @@ func ExtractGzipCPIOArchive(r io.Reader, destDir string, onProgress func(bytesRe
 
 		// Sanitize path against directory traversal ("Zip-Slip")
 		cleanRel := filepath.Clean(strings.TrimPrefix(entryName, "./"))
-		if cleanRel == "." || strings.HasPrefix(cleanRel, "..") || filepath.IsAbs(cleanRel) {
+		if cleanRel == "." || !filepath.IsLocal(cleanRel) {
 			if fileSize > 0 {
 				_, _ = io.CopyN(io.Discard, gzReader, int64(fileSize))
 			}
@@ -146,15 +164,24 @@ func ExtractGzipCPIOArchive(r io.Reader, destDir string, onProgress func(bytesRe
 
 		_ = os.MkdirAll(filepath.Dir(targetPath), 0755)
 		safeTargetPath := deduplicateFilePath(targetPath)
-		outFile, err := os.Create(safeTargetPath)
+		// O_EXCL so it never overwrites a file that's already there
+		outFile, err := os.OpenFile(safeTargetPath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0644)
 		if err != nil {
 			return extracted, err
 		}
 
 		limitedReader := io.LimitReader(gzReader, int64(fileSize))
 		n, copyErr := io.Copy(outFile, limitedReader)
-		_ = outFile.Close()
+		closeErr := outFile.Close()
+		// the stream ended early, don't keep a half written file
+		if copyErr == nil && n != int64(fileSize) {
+			copyErr = fmt.Errorf("truncated CPIO entry %q: got %d of %d bytes", cleanRel, n, fileSize)
+		}
+		if copyErr == nil {
+			copyErr = closeErr
+		}
 		if copyErr != nil {
+			_ = os.Remove(safeTargetPath)
 			return extracted, copyErr
 		}
 
@@ -184,7 +211,8 @@ func deduplicateFilePath(targetPath string) string {
 	return targetPath
 }
 
-func writeODCEntry(w io.Writer, inode int, name string, mode os.FileMode, mtime time.Time, content []byte) error {
+// writes the 76 byte odc header and the file name
+func writeODCHeader(w io.Writer, inode int, name string, mode os.FileMode, mtime time.Time, size int64) error {
 	nameWithNull := name + "\x00"
 	cMode := uint32(0100644)
 	if mode.IsDir() {
@@ -203,21 +231,14 @@ func writeODCEntry(w io.Writer, inode int, name string, mode os.FileMode, mtime 
 		0,
 		uint64(mtime.Unix()),
 		len(nameWithNull),
-		len(content),
+		size,
 	)
 
 	if _, err := io.WriteString(w, header); err != nil {
 		return err
 	}
-	if _, err := io.WriteString(w, nameWithNull); err != nil {
-		return err
-	}
-	if len(content) > 0 {
-		if _, err := w.Write(content); err != nil {
-			return err
-		}
-	}
-	return nil
+	_, err := io.WriteString(w, nameWithNull)
+	return err
 }
 
 func writeODCTrailer(w io.Writer) error {

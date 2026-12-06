@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -68,11 +69,24 @@ type Server struct {
 	visible         bool
 	tlsConfig       *tls.Config
 	httpServer      *http.Server
-	pendingAsks     map[string]chan bool
+	pendingAsks     map[string]*pendingAsk
 	approvedSenders map[string]time.Time // Security gate: tracks remote IPs approved via /Ask
 	history         []TransferEvent
 	onEvent         func(TransferEvent)
 }
+
+// an /ask that's waiting on the user to accept or decline
+type pendingAsk struct {
+	decision chan bool
+	prompt   TransferPrompt
+}
+
+const (
+	// 8MB cap on /discover and /ask bodies so a device can't eat all the memory
+	maxPlistBodySize   = 8 << 20
+	askDecisionTimeout = 60 * time.Second
+	maxHistoryEvents   = 200
+)
 
 func NewServer(deviceID, computerName, modelName, downloadDir string, port int, onEvent func(TransferEvent)) (*Server, error) {
 	tlsCfg, err := GenerateAirDropTLSConfig(deviceID)
@@ -94,7 +108,7 @@ func NewServer(deviceID, computerName, modelName, downloadDir string, port int, 
 		autoAccept:      false,
 		visible:         true,
 		tlsConfig:       tlsCfg,
-		pendingAsks:     make(map[string]chan bool),
+		pendingAsks:     make(map[string]*pendingAsk),
 		approvedSenders: make(map[string]time.Time),
 		onEvent:         onEvent,
 	}, nil
@@ -117,12 +131,17 @@ func (s *Server) Start(ctx context.Context) error {
 		}
 		s.port = fallbackPort
 	}
+	// save the port we actually got (matters when port is 0)
+	if tcpAddr, ok := ln.Addr().(*net.TCPAddr); ok {
+		s.port = tcpAddr.Port
+	}
 
 	tlsListener := tls.NewListener(ln, s.tlsConfig)
 	s.httpServer = &http.Server{
-		Handler:      mux,
-		ReadTimeout:  120 * time.Second,
-		WriteTimeout: 120 * time.Second,
+		Handler: mux,
+		// only time out the headers, a full ReadTimeout would kill big uploads
+		ReadHeaderTimeout: 15 * time.Second,
+		IdleTimeout:       120 * time.Second,
 	}
 
 	go func() {
@@ -207,25 +226,41 @@ func (s *Server) SetAutoAccept(auto bool) {
 
 func (s *Server) RespondToAsk(transferID string, accept bool) bool {
 	s.mu.Lock()
-	ch, ok := s.pendingAsks[transferID]
+	pa, ok := s.pendingAsks[transferID]
 	if ok {
 		delete(s.pendingAsks, transferID)
 	}
 	s.mu.Unlock()
 
 	if ok {
-		ch <- accept
+		pa.decision <- accept
 		return true
 	}
 	return false
 }
 
+// returns the /ask prompts still waiting on the user, oldest first
+func (s *Server) PendingPrompts() []TransferPrompt {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	list := make([]TransferPrompt, 0, len(s.pendingAsks))
+	for _, pa := range s.pendingAsks {
+		list = append(list, pa.prompt)
+	}
+	sort.Slice(list, func(i, j int) bool { return list[i].CreatedAt.Before(list[j].CreatedAt) })
+	return list
+}
+
 // handleDiscover responds to Apple's `POST /Discover` request with a `bplist00` binary plist
 // containing ReceiverComputerName, ReceiverModelName, and ReceiverMediaCapabilities.
 func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
-	reqBody, _ := io.ReadAll(r.Body)
-	senderName, _ := parseDiscoverRequestPayload(reqBody)
 	defer r.Body.Close()
+	reqBody, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxPlistBodySize))
+	if err != nil {
+		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+		return
+	}
+	senderName, _ := parseDiscoverRequestPayload(reqBody)
 
 	mediaCaps := map[string]any{
 		"Version": 1,
@@ -255,21 +290,25 @@ func (s *Server) handleDiscover(w http.ResponseWriter, r *http.Request) {
 	s.emit(TransferEvent{
 		Type:       "discover",
 		TransferID: senderName,
-		PeerName:  r.RemoteAddr,
-		Timestamp: time.Now(),
+		PeerName:   r.RemoteAddr,
+		Timestamp:  time.Now(),
 	})
 }
 
 // handleAsk parses an incoming `POST /Ask` request (`bplist00` or XML plist), prompts the user
 // unless AutoAccept is enabled, and records approval for `POST /Upload`.
 func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
-	body, _ := io.ReadAll(r.Body)
 	defer r.Body.Close()
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, maxPlistBodySize))
+	if err != nil {
+		http.Error(w, "request body too large", http.StatusRequestEntityTooLarge)
+		return
+	}
 
 	senderName, senderModel, files := parseIncomingAskPayload(body)
 	transferID := fmt.Sprintf("xfer-%d", time.Now().UnixNano())
 
-	prompt := &TransferPrompt{
+	prompt := TransferPrompt{
 		TransferID:         transferID,
 		SenderComputerName: senderName,
 		SenderModelName:    senderModel,
@@ -288,28 +327,38 @@ func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	decisionCh := make(chan bool, 1)
-	if !auto {
-		s.pendingAsks[transferID] = decisionCh
+	if auto {
+		// auto accept is on, so don't show a prompt for this one
+		prompt.Status = "auto-accepted"
+	} else {
+		s.pendingAsks[transferID] = &pendingAsk{decision: decisionCh, prompt: prompt}
 	}
 	s.mu.Unlock()
 
+	eventPrompt := prompt
 	s.emit(TransferEvent{
 		Type:       "ask",
 		TransferID: transferID,
 		PeerName:   senderName,
-		Prompt:     prompt,
+		Prompt:     &eventPrompt,
 		Timestamp:  time.Now(),
 	})
 
 	accepted := true
 	if !auto {
+		timer := time.NewTimer(askDecisionTimeout)
 		select {
 		case accepted = <-decisionCh:
-		case <-time.After(60 * time.Second):
+		case <-timer.C:
 			accepted = false
 		case <-r.Context().Done():
 			accepted = false
 		}
+		// clean up the pending ask whether it was answered, timed out, or the sender left
+		timer.Stop()
+		s.mu.Lock()
+		delete(s.pendingAsks, transferID)
+		s.mu.Unlock()
 	}
 
 	if !accepted {
@@ -321,9 +370,10 @@ func (s *Server) handleAsk(w http.ResponseWriter, r *http.Request) {
 	remoteHost := extractRemoteIP(r.RemoteAddr)
 	s.mu.Lock()
 	s.approvedSenders[remoteHost] = time.Now().Add(5 * time.Minute)
+	cName := s.computerName
 	s.mu.Unlock()
 
-	respBytes := buildAskAcceptBinaryPlist(s.computerName, s.modelName)
+	respBytes := buildAskAcceptBinaryPlist(cName, s.modelName)
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(respBytes)
@@ -407,17 +457,41 @@ func (s *Server) SendFiles(ctx context.Context, targetHost string, targetPort in
 
 	client := &http.Client{
 		Transport: &http.Transport{
-			TLSClientConfig: s.tlsConfig,
+			TLSClientConfig:     s.tlsConfig,
+			TLSHandshakeTimeout: 10 * time.Second,
 		},
-		Timeout: 90 * time.Second,
 	}
 
-	// Step 1: POST /Discover (bplist00)
+	var entries []FileEntry
+	for _, fp := range filePaths {
+		info, err := os.Stat(fp)
+		if err != nil {
+			return err
+		}
+		// folders aren't packed into the archive yet so fail early
+		if info.IsDir() {
+			return fmt.Errorf("sending folders is not supported yet: %s", filepath.Base(fp))
+		}
+		entries = append(entries, FileEntry{
+			FileName:            filepath.Base(fp),
+			FileType:            detectAppleUTI(fp),
+			FileBomPath:         "./" + filepath.Base(fp),
+			FileIsDirectory:     false,
+			ConvertMediaFormats: false,
+			FileSize:            info.Size(),
+		})
+	}
+
 	s.mu.Lock()
 	cName := s.computerName
 	s.mu.Unlock()
+
+	// Step 1: POST /Discover (bplist00)
 	discoverBody := buildDiscoverRequestBinaryPlist(cName, s.modelName, s.deviceID)
-	reqDisc, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/Discover", bytes.NewReader(discoverBody))
+	// /discover should be quick
+	discCtx, cancelDisc := context.WithTimeout(ctx, 15*time.Second)
+	defer cancelDisc()
+	reqDisc, err := http.NewRequestWithContext(discCtx, http.MethodPost, baseURL+"/Discover", bytes.NewReader(discoverBody))
 	if err != nil {
 		return err
 	}
@@ -427,27 +501,18 @@ func (s *Server) SendFiles(ctx context.Context, targetHost string, targetPort in
 	if err != nil {
 		return fmt.Errorf("AirDrop /Discover handshake failed against %s: %w", baseURL, err)
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(respDisc.Body, maxPlistBodySize))
 	_ = respDisc.Body.Close()
-
-	// Step 2: POST /Ask (bplist00)
-	var entries []FileEntry
-	for _, fp := range filePaths {
-		info, err := os.Stat(fp)
-		if err != nil {
-			return err
-		}
-		entries = append(entries, FileEntry{
-			FileName:            filepath.Base(fp),
-			FileType:            detectAppleUTI(fp),
-			FileBomPath:         "./" + filepath.Base(fp),
-			FileIsDirectory:     info.IsDir(),
-			ConvertMediaFormats: false,
-			FileSize:            info.Size(),
-		})
+	if respDisc.StatusCode != http.StatusOK {
+		return fmt.Errorf("AirDrop /Discover rejected by %s (HTTP %d)", baseURL, respDisc.StatusCode)
 	}
 
-	askBody := buildAskRequestBinaryPlist(s.computerName, s.modelName, s.deviceID, entries)
-	reqAsk, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/Ask", bytes.NewReader(askBody))
+	// Step 2: POST /Ask (bplist00)
+	askBody := buildAskRequestBinaryPlist(cName, s.modelName, s.deviceID, entries)
+	// /ask waits for the other person to tap accept so give it longer
+	askCtx, cancelAsk := context.WithTimeout(ctx, askDecisionTimeout+30*time.Second)
+	defer cancelAsk()
+	reqAsk, err := http.NewRequestWithContext(askCtx, http.MethodPost, baseURL+"/Ask", bytes.NewReader(askBody))
 	if err != nil {
 		return err
 	}
@@ -457,21 +522,38 @@ func (s *Server) SendFiles(ctx context.Context, targetHost string, targetPort in
 	if err != nil {
 		return fmt.Errorf("AirDrop /Ask failed: %w", err)
 	}
+	_, _ = io.Copy(io.Discard, io.LimitReader(respAsk.Body, maxPlistBodySize))
 	_ = respAsk.Body.Close()
 	if respAsk.StatusCode != http.StatusOK {
 		return fmt.Errorf("recipient declined AirDrop transfer (HTTP %d)", respAsk.StatusCode)
 	}
 
 	// Step 3: POST /Upload (Gzip POSIX 070707 CPIO archive)
-	archiveBytes, err := CreateGzipCPIOArchive(filePaths)
+	// build the archive on disk instead of in memory so big files don't run out of ram
+	archive, err := os.CreateTemp("", "hackdrop-upload-*.cpgz")
 	if err != nil {
+		return fmt.Errorf("failed to create upload archive: %w", err)
+	}
+	defer os.Remove(archive.Name())
+	defer archive.Close()
+
+	if err := WriteGzipCPIOArchive(archive, filePaths); err != nil {
 		return fmt.Errorf("failed to pack CPIO archive: %w", err)
 	}
-
-	reqUp, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/Upload", bytes.NewReader(archiveBytes))
+	archiveSize, err := archive.Seek(0, io.SeekCurrent)
 	if err != nil {
 		return err
 	}
+	if _, err := archive.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+
+	reqUp, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/Upload", io.NopCloser(archive))
+	if err != nil {
+		return err
+	}
+	// set the length so the upload isn't sent chunked
+	reqUp.ContentLength = archiveSize
 	reqUp.Header.Set("Content-Type", "application/x-cpio")
 	reqUp.Header.Set("User-Agent", "AirDrop/1.0")
 	respUp, err := client.Do(reqUp)
@@ -487,7 +569,7 @@ func (s *Server) SendFiles(ctx context.Context, targetHost string, targetPort in
 		Type:        "complete",
 		TransferID:  fmt.Sprintf("sent-%d", time.Now().UnixNano()),
 		PeerName:    targetHost,
-		BytesCopied: int64(len(archiveBytes)),
+		BytesCopied: archiveSize,
 		SavedFiles:  filePaths,
 		Timestamp:   time.Now(),
 	})
@@ -505,6 +587,10 @@ func extractRemoteIP(remoteAddr string) string {
 func (s *Server) emit(ev TransferEvent) {
 	s.mu.Lock()
 	s.history = append(s.history, ev)
+	// keep only the most recent events
+	if len(s.history) > maxHistoryEvents {
+		s.history = append([]TransferEvent(nil), s.history[len(s.history)-maxHistoryEvents:]...)
+	}
 	cb := s.onEvent
 	s.mu.Unlock()
 	if cb != nil {
