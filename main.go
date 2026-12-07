@@ -51,7 +51,7 @@ func main() {
 	fmt.Printf("  Local IP  : %s:%d (IPv6 %s)\n", state.LocalIPv4, state.HTTPSPort, state.LocalIPv6)
 	fmt.Printf("  Downloads : %s\n", state.DownloadDir)
 	fmt.Printf("  BLE Frame : %s\n", state.BLEFrameHex)
-	fmt.Printf("  Version   : 0.3-alpha\n")
+	fmt.Printf("  Version   : 0.3.1-alpha\n")
 	fmt.Printf("============================================================\n")
 
 	if !*headless {

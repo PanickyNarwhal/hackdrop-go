@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/hex"
 	"fmt"
+	"log"
 	"net"
 	"os"
 	"path/filepath"
@@ -173,6 +174,7 @@ func (c *Coordinator) Start(parentCtx context.Context) error {
 	if err := c.airdropServer.Start(ctx); err != nil {
 		return err
 	}
+	log.Printf("airdrop: HTTPS server listening on port %d", c.airdropServer.Port())
 
 	iface, ipv6LL, _ := c.lanEngine.Interface()
 	_ = c.mdnsEngine.Start(ctx, iface, ipv6LL, c.lanEngine.IPv4())

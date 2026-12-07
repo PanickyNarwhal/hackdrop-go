@@ -317,16 +317,22 @@ function renderState(st) {
     // peer names come from the network so they go in data attributes, never inline onclick
     peersGrid.innerHTML = peers.map(p => {
       const initial = (p.displayName || 'D').trim().charAt(0).toUpperCase();
+      const meta = p.handoffOnly
+        ? 'Nearby (Handoff) · not AirDrop-reachable yet'
+        : `${p.ipv4Addr || p.ipv6Addr}:${p.port}`;
+      const sendAttrs = p.handoffOnly
+        ? 'disabled title="This device was found through Handoff, not AirDrop"'
+        : '';
       return `
         <div class="peer-card">
           <div class="peer-card-left">
             <div class="peer-avatar">${escapeHTML(initial)}</div>
             <div style="min-width:0;">
               <div class="peer-name">${escapeHTML(p.displayName)}</div>
-              <div class="peer-meta">${escapeHTML(p.ipv4Addr || p.ipv6Addr)}:${p.port}</div>
+              <div class="peer-meta">${escapeHTML(meta)}</div>
             </div>
           </div>
-          <button type="button" class="mac-btn mac-btn-primary" data-send-peer-id="${escapeHTML(p.instanceId)}" data-send-peer-name="${escapeHTML(p.displayName)}">
+          <button type="button" class="mac-btn mac-btn-primary" ${sendAttrs} data-send-peer-id="${escapeHTML(p.instanceId)}" data-send-peer-name="${escapeHTML(p.displayName)}">
             Send
           </button>
         </div>

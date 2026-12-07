@@ -5,11 +5,11 @@ import (
 	"context"
 	"encoding/binary"
 	"fmt"
+	"log"
 	"net"
 	"strconv"
 	"strings"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -38,6 +38,7 @@ type PeerService struct {
 	Flags       int               `json:"flags"`
 	TXTRecords  map[string]string `json:"txtRecords"`
 	Transport   string            `json:"transport"`
+	HandoffOnly bool              `json:"handoffOnly"`
 	LastSeen    time.Time         `json:"lastSeen"`
 }
 
@@ -52,6 +53,11 @@ type Engine struct {
 	peers        map[string]*PeerService
 	onPeerFound  func(PeerService)
 	cancel       context.CancelFunc
+
+	mcast4     *net.UDPConn
+	mcast6     *net.UDPConn
+	logMu      sync.Mutex
+	lastLogged map[string]time.Time
 }
 
 func NewEngine(instanceID, computerName, modelName string, port int, onPeer func(PeerService)) *Engine {
@@ -62,12 +68,19 @@ func NewEngine(instanceID, computerName, modelName string, port int, onPeer func
 		port:         port,
 		peers:        make(map[string]*PeerService),
 		onPeerFound:  onPeer,
+		lastLogged:   make(map[string]time.Time),
 	}
 }
 
 func (e *Engine) Start(ctx context.Context, iface *net.Interface, ipv6LL, ipv4 net.IP) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	e.cancel = cancel
+
+	ifName := "<none>"
+	if iface != nil {
+		ifName = iface.Name
+	}
+	log.Printf("mdns: using interface %q ipv4=%v ipv6=%v", ifName, ipv4, ipv6LL)
 
 	// 1. Shared-port (:5353) multicast listeners
 	go e.listenMulticastIPv4(runCtx, iface, ipv6LL, ipv4)
@@ -84,6 +97,43 @@ func (e *Engine) Stop() {
 	if e.cancel != nil {
 		e.cancel()
 	}
+}
+
+func (e *Engine) setMulticastConn(v6 bool, conn *net.UDPConn) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if v6 {
+		e.mcast6 = conn
+	} else {
+		e.mcast4 = conn
+	}
+}
+
+func (e *Engine) announce(v6 bool, dst *net.UDPAddr, ipv6LL, ipv4 net.IP) {
+	e.mu.RLock()
+	conn := e.mcast4
+	if v6 {
+		conn = e.mcast6
+	}
+	e.mu.RUnlock()
+	if conn == nil || dst == nil {
+		return
+	}
+	if err := e.sendAirDropAnnouncement(conn, dst, ipv6LL, ipv4); err != nil {
+		e.logEvery("announce-err-"+dst.String(), 30*time.Second, "mdns: announcement to %s failed: %v", dst, err)
+	}
+}
+
+func (e *Engine) logEvery(key string, every time.Duration, format string, args ...any) {
+	e.logMu.Lock()
+	last, seen := e.lastLogged[key]
+	if seen && time.Since(last) < every {
+		e.logMu.Unlock()
+		return
+	}
+	e.lastLogged[key] = time.Now()
+	e.logMu.Unlock()
+	log.Printf(format, args...)
 }
 
 func (e *Engine) Peers() []PeerService {
@@ -114,6 +164,11 @@ func (e *Engine) UpsertPeer(peer PeerService) {
 			if strings.HasPrefix(peer.DisplayName, "Apple ") && !strings.HasPrefix(existing.DisplayName, "Apple ") {
 				peer.DisplayName = existing.DisplayName
 			}
+			if peer.HandoffOnly && !existing.HandoffOnly {
+				peer.HandoffOnly = false
+				peer.Port = existing.Port
+				peer.Transport = existing.Transport
+			}
 			break
 		}
 	}
@@ -137,13 +192,14 @@ func (e *Engine) runActiveTransceiverIPv4(ctx context.Context, iface *net.Interf
 	}
 	conn, err := net.ListenUDP("udp4", &net.UDPAddr{IP: bindIP, Port: 0})
 	if err != nil {
+		log.Printf("mdns: can't open IPv4 query socket on %v: %v", bindIP, err)
 		return
 	}
 	defer conn.Close()
 
 	mcastDst := &net.UDPAddr{IP: net.ParseIP("224.0.0.251"), Port: 5353}
 	_ = e.sendDiscoveryQueries(conn, mcastDst)
-	_ = e.sendAirDropAnnouncement(conn, mcastDst, ipv6LL, ipv4)
+	e.announce(false, mcastDst, ipv6LL, ipv4)
 
 	go func() {
 		ticker := time.NewTicker(3 * time.Second)
@@ -154,7 +210,7 @@ func (e *Engine) runActiveTransceiverIPv4(ctx context.Context, iface *net.Interf
 				return
 			case <-ticker.C:
 				_ = e.sendDiscoveryQueries(conn, mcastDst)
-				_ = e.sendAirDropAnnouncement(conn, mcastDst, ipv6LL, ipv4)
+				e.announce(false, mcastDst, ipv6LL, ipv4)
 			}
 		}
 	}()
@@ -182,6 +238,7 @@ func (e *Engine) runActiveTransceiverIPv6(ctx context.Context, iface *net.Interf
 	}
 	conn, err := net.ListenUDP("udp6", localAddr)
 	if err != nil {
+		log.Printf("mdns: can't open IPv6 query socket on %v: %v", localAddr, err)
 		return
 	}
 	defer conn.Close()
@@ -192,7 +249,7 @@ func (e *Engine) runActiveTransceiverIPv6(ctx context.Context, iface *net.Interf
 	}
 
 	_ = e.sendDiscoveryQueries(conn, mcastDst)
-	_ = e.sendAirDropAnnouncement(conn, mcastDst, ipv6LL, ipv4)
+	e.announce(true, mcastDst, ipv6LL, ipv4)
 
 	go func() {
 		ticker := time.NewTicker(4 * time.Second)
@@ -203,7 +260,7 @@ func (e *Engine) runActiveTransceiverIPv6(ctx context.Context, iface *net.Interf
 				return
 			case <-ticker.C:
 				_ = e.sendDiscoveryQueries(conn, mcastDst)
-				_ = e.sendAirDropAnnouncement(conn, mcastDst, ipv6LL, ipv4)
+				e.announce(true, mcastDst, ipv6LL, ipv4)
 			}
 		}
 	}()
@@ -225,26 +282,17 @@ func (e *Engine) runActiveTransceiverIPv6(ctx context.Context, iface *net.Interf
 }
 
 func (e *Engine) listenMulticastIPv4(ctx context.Context, iface *net.Interface, ipv6LL, ipv4 net.IP) {
-	lc := net.ListenConfig{
-		Control: func(network, address string, c syscall.RawConn) error {
-			return nil
-		},
-	}
-	pktConn, err := lc.ListenPacket(ctx, "udp4", "0.0.0.0:5353")
+	mcast := &net.UDPAddr{IP: net.ParseIP("224.0.0.251"), Port: 5353}
+	udpConn, err := net.ListenMulticastUDP("udp4", iface, mcast)
 	if err != nil {
-		conn, err2 := net.ListenMulticastUDP("udp4", iface, &net.UDPAddr{IP: net.ParseIP("224.0.0.251"), Port: 5353})
-		if err2 != nil {
-			return
-		}
-		pktConn = conn
-	}
-	defer pktConn.Close()
-
-	udpConn, ok := pktConn.(*net.UDPConn)
-	if !ok {
+		log.Printf("mdns: can't open IPv4 port 5353: %v (Macs won't see us over IPv4)", err)
 		return
 	}
-	mcast := &net.UDPAddr{IP: net.ParseIP("224.0.0.251"), Port: 5353}
+	defer udpConn.Close()
+	log.Printf("mdns: listening on IPv4 port 5353")
+	e.setMulticastConn(false, udpConn)
+	defer e.setMulticastConn(false, nil)
+
 	buf := make([]byte, 9000)
 	for {
 		select {
@@ -268,9 +316,13 @@ func (e *Engine) listenMulticastIPv6(ctx context.Context, iface *net.Interface, 
 	}
 	conn, err := net.ListenMulticastUDP("udp6", iface, addr)
 	if err != nil {
+		log.Printf("mdns: can't open IPv6 port 5353: %v (Macs won't see us over IPv6)", err)
 		return
 	}
 	defer conn.Close()
+	log.Printf("mdns: listening on IPv6 port 5353")
+	e.setMulticastConn(true, conn)
+	defer e.setMulticastConn(true, nil)
 
 	buf := make([]byte, 9000)
 	for {
@@ -388,9 +440,13 @@ func (e *Engine) handlePacket(pkt []byte, src *net.UDPAddr, iface *net.Interface
 	isResponse := (flags & 0x8000) != 0
 
 	if !isResponse {
-		_ = e.sendAirDropAnnouncement(conn, mcast, ipv6LL, ipv4)
+		v6 := src != nil && src.IP.To4() == nil
+		if src != nil && strings.Contains(rawLower, "_airdrop") {
+			e.logEvery("query-"+src.IP.String(), 30*time.Second, "mdns: AirDrop browse query from %s, answering", src)
+		}
+		e.announce(v6, mcast, ipv6LL, ipv4)
 		if src != nil {
-			_ = e.sendAirDropAnnouncement(conn, src, ipv6LL, ipv4)
+			e.announce(v6, src, ipv6LL, ipv4)
 		}
 		return
 	}
@@ -401,6 +457,11 @@ func (e *Engine) handlePacket(pkt []byte, src *net.UDPAddr, iface *net.Interface
 
 	parsed := parseDNSResponseRecords(pkt, src, iface)
 	if parsed != nil {
+		if parsed.HandoffOnly {
+			e.logEvery("peer-"+src.IP.String(), 30*time.Second, "mdns: Handoff device %q at %s (not AirDrop-reachable)", parsed.DisplayName, src.IP)
+		} else {
+			e.logEvery("peer-"+src.IP.String(), 30*time.Second, "mdns: AirDrop service %q at %s port %d", parsed.DisplayName, src.IP, parsed.Port)
+		}
 		e.UpsertPeer(*parsed)
 	}
 }
@@ -541,6 +602,10 @@ func parseDNSResponseRecords(pkt []byte, src *net.UDPAddr, iface *net.Interface)
 		}
 	}
 
+	if peer.Transport != "AirDrop Bonjour (_airdrop._tcp)" {
+		peer.HandoffOnly = true
+		peer.Transport = "Handoff only (not AirDrop-reachable)"
+	}
 	return peer
 }
 
