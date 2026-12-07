@@ -8,6 +8,9 @@ Bare with me, this is a slight mess of a README and I will clean it up and polis
 > This is a VERY early proof of concept/alpha. I've only been working on it for several weeks, so don't expect it to be amazing right out the gate. On top of that, I do want to make it very clear that I did use an LLM to help write, clean up, and structure the code along my base framework.
 > This is **not** even close to being finished.
 
+### Project Update 12.7.2026
+After a lot of testing and experimenting, my end conclusion is that this won't be fully possible on Windows. The reason for that being, Windows is able to find and scan the Macs on the network, but macOS will only accept any devices it finds on awdl0. For now I'm going to further pursue development of the project on Linux, but for the time being, Windows will be put on pause. 
+
 ### So... Why?
 So why on earth am I doing this when Localsend and Quickshare and a multitude of other solutions are out there? Simply put, in my opinion they are not as convenient as AirDrop. Especially if a non-techy friend just wants to quickly AirDrop me something. 
 
@@ -32,6 +35,7 @@ In past, the kexts `itlwm` and `AirportItlwm` couldn't support AirDrop due to AW
 
 ### Not Working / WIP
 * Contacts Only AirDrop - Probably will not be supported and I may not work on it. It needs Apple signed iCloud certs.
+* Windows file sharing of any sort or anything AWDL
 * Keeping a connection to macOS Tahoe or Golden Gate before it crashes after two minutes. Newer `sharingd` versions drop P2P signals over AWDL incredibly quickly since the frames aren't synced.
 * Full Kernal Drivers - (`nl80211 and IO80211` kext) Need it to hook up a raw `nl80211` monitor frame injection for Linux. And also to mess around with a kext/daemon for Sonoma/Sequoia/Tahoe on Intel WiFi chips (`itlwm`)
 
